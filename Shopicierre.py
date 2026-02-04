@@ -6,12 +6,7 @@ Streamlit: Limpieza + normalización + mapeo de productos (packs) + gramaje
 - Columna AN: MAYÚSCULAS sin acentos + corrige mojibake (ej. LeÃ³n -> LEON)
 - Columna AP: estados (abreviados) -> nombre completo, MAYÚSCULAS sin acentos
 - Columnas Q (cantidad vendida) y R (título producto):
-    -> crea 3 columnas nuevas: Cantidad (unidades), UPC, Descripcion
-    -> Cantidad = Q * factor_pack
-- Crea columna Gramaje (en gramos) a partir de la descripción/título
-
-Ejecuta:
-  streamlit run streamlit_app.py
+    -> crea 4 columnas nuevas: Cantidad (unidades), UPC, Descripcion, Gramaje
 """
 
 import io
@@ -24,28 +19,21 @@ import streamlit as st
 
 
 # -----------------------------
-# Utilidades texto
+# Utilidades de texto
 # -----------------------------
 def fix_mojibake(s: str) -> str:
-    """
-    Corrige textos tipo 'LeÃ³n' que vienen por doble-encoding (utf-8 interpretado como latin-1).
-    Si no aplica, regresa el original.
-    """
     if s is None:
         return s
     if not isinstance(s, str):
         s = str(s)
 
-    # intentamos varias veces (por si hay doble capa)
     out = s
     for _ in range(2):
         try:
-            # si contiene patrones típicos, intentamos reparar
             if any(x in out for x in ["Ã", "Â", "â", "€", "™", "œ", "�"]):
-                out2 = out.encode("latin1", errors="ignore").decode("utf-8", errors="ignore")
-                # si empeora o queda vacío, detenemos
-                if out2 and out2 != out:
-                    out = out2
+                tmp = out.encode("latin1", errors="ignore").decode("utf-8", errors="ignore")
+                if tmp and tmp != out:
+                    out = tmp
                 else:
                     break
             else:
@@ -56,44 +44,33 @@ def fix_mojibake(s: str) -> str:
 
 
 def strip_accents_upper(s: str) -> str:
-    """Quita acentos/diacríticos y convierte a MAYÚSCULAS."""
     if s is None:
         return s
     if not isinstance(s, str):
         s = str(s)
     s = fix_mojibake(s)
     s = unicodedata.normalize("NFKD", s)
-    s = "".join(ch for ch in s if not unicodedata.combining(ch))
+    s = "".join(c for c in s if not unicodedata.combining(c))
     return s.upper().strip()
 
 
 # -----------------------------
-# Columnas por letra Excel (AN, AP, Q, R)
+# Columnas tipo Excel (AN, AP…)
 # -----------------------------
-def excel_col_to_index(col_letters: str) -> int:
-    """A -> 0, Z -> 25, AA -> 26, AN -> 39, etc."""
-    col_letters = col_letters.strip().upper()
+def excel_col_to_index(col: str) -> int:
+    col = col.upper().strip()
     n = 0
-    for ch in col_letters:
-        if not ("A" <= ch <= "Z"):
-            raise ValueError(f"Columna inválida: {col_letters}")
-        n = n * 26 + (ord(ch) - ord("A") + 1)
-    return n - 1  # 0-based
+    for c in col:
+        n = n * 26 + (ord(c) - ord("A") + 1)
+    return n - 1
 
 
-def get_col_name_by_letter_or_name(df: pd.DataFrame, col_letter: str):
-    """
-    Devuelve el nombre de la columna a usar:
-    - Si existe una columna llamada exactamente 'AN'/'AP'/'Q'/'R' (o variantes), úsala.
-    - Si no, usa la posición por letra de Excel (AN/AP/Q/R).
-    """
-    # 1) por nombre exacto
-    candidates = {str(c).strip().upper(): c for c in df.columns}
-    if col_letter.upper() in candidates:
-        return candidates[col_letter.upper()]
+def get_col_name_by_letter_or_name(df: pd.DataFrame, letter: str):
+    candidates = {str(c).upper(): c for c in df.columns}
+    if letter.upper() in candidates:
+        return candidates[letter.upper()]
 
-    # 2) por índice (posición)
-    idx = excel_col_to_index(col_letter)
+    idx = excel_col_to_index(letter)
     if idx < len(df.columns):
         return df.columns[idx]
 
@@ -101,10 +78,9 @@ def get_col_name_by_letter_or_name(df: pd.DataFrame, col_letter: str):
 
 
 # -----------------------------
-# Estados de México (abreviaturas -> nombre completo)
+# Estados de México (AP)
 # -----------------------------
 STATE_MAP = {
-    # 3 letras comunes (puedes agregar más si tu archivo usa otras)
     "AGS": "AGUASCALIENTES",
     "BCN": "BAJA CALIFORNIA",
     "BCS": "BAJA CALIFORNIA SUR",
@@ -121,9 +97,11 @@ STATE_MAP = {
     "JAL": "JALISCO",
     "MEX": "ESTADO DE MEXICO",
     "MIC": "MICHOACAN",
+    "MICH": "MICHOACAN",
     "MOR": "MORELOS",
     "NAY": "NAYARIT",
     "NLE": "NUEVO LEON",
+    "NL": "NUEVO LEON",
     "OAX": "OAXACA",
     "PUE": "PUEBLA",
     "QRO": "QUERETARO",
@@ -134,24 +112,30 @@ STATE_MAP = {
     "TAB": "TABASCO",
     "TAM": "TAMAULIPAS",
     "TLX": "TLAXCALA",
+    "TLAX": "TLAXCALA",
     "VER": "VERACRUZ",
     "YUC": "YUCATAN",
     "ZAC": "ZACATECAS",
-"DF": "CIUDAD DE MEXICO",          # antes del cambio a CDMX
-    "MICH": "MICHOACAN", 
+
+    # equivalencias solicitadas
+    "CHIH": "CHIHUAHUA",
+    "CHIS": "CHIAPAS",
+    "BC": "BAJA CALIFORNIA",
+    "COAH": "COAHUILA",
+    "DF": "CDMX",
 }
 
 
 def normalize_state(value: str) -> str:
+    if value is None:
+        return None
     v = strip_accents_upper(value)
-    v = re.sub(r"\s+", " ", v).strip()
-    # Si ya viene completo, lo dejamos (pero sin acentos y en mayúsculas)
-    # Si viene abreviado, lo convertimos.
+    v = re.sub(r"\s+", " ", v)
     return STATE_MAP.get(v, v)
 
 
 # -----------------------------
-# Productos (R) -> factor, UPC, descripción estándar
+# Productos / packs
 # -----------------------------
 @dataclass(frozen=True)
 class ProductRule:
@@ -161,84 +145,62 @@ class ProductRule:
 
 
 RAW_RULES = {
-    # IMPORTANTE: estos textos se normalizan con strip_accents_upper() antes de comparar.
-    "FORMULA CRECELAC BEBE 0-12 MESES 1.5 KG": ProductRule(
-        factor=1, upc="7501468141043", desc="CRECELAC 0-12 M 1.5 KG"
-    ),
-    "LECHELAK LECHE ENTERA DE CABRA EN POLVO 340GR": ProductRule(
-        factor=1, upc="7501468144501", desc="LECHELAK LECHE DE CABRA 340 G"
-    ),
-    "6 PACK FORMULA CRECELAC BEBE 0-12 MESES 800GR": ProductRule(
-        factor=6, upc="7501468140442", desc="CRECELAC 0-12 M 800 GR"
-    ),
-    "6 PACK FORMULA CRECELAC FIRSTEP 1-3 ANOS 1.5 KG": ProductRule(
-        factor=6, upc="7501468140947", desc="CRECELAC FIRSTEP 1-3 AÑOS 1.5 KG"
-    ),
-    "6 PACK FORMULA CRECELAC FIRSTEP 1-3 ANOS 800GR": ProductRule(
-        factor=6, upc="7501468148301", desc="CRECELAC FIRSTEP 1-3 AÑOS 800 GR"
-    ),
-    "12 PACK LECHELAK - LECHE ENTERA DE CABRA - 340GR": ProductRule(
-        factor=12, upc="7501468144501", desc="LECHELAK LECHE DE CABRA 340 G"
-    ),
-    "FORMULA CRECELAC FIRSTEP 1-3 ANOS 360GR": ProductRule(
-        factor=1, upc="7501468148103", desc="CRECELAC FIRSTEP 1-3 AÑOS 360 GR"
-    ),
-    # Nota: tu lista venía con esta equivalencia tal cual (aunque suena raro). La respeto.
-    "FORMULA CRECELAC FIRSTEP 1-3 ANOS 800GR": ProductRule(
-        factor=1, upc="7501468140442", desc="CRECELAC 0-12 M 800 GR"
-    ),
-    "FORMULA CRECELAC BEBE 0-12 MESES 400GR": ProductRule(
-        factor=1, upc="7501468145508", desc="CRECELAC 0-12 M 400 GR"
-    ),
-    "12 PACK CRECELAC BEBE 0-12 MESES 400GR": ProductRule(
-        factor=12, upc="7501468145508", desc="CRECELAC 0-12 M 400 GR"
-    ),
+    "FORMULA CRECELAC BEBE 0-12 MESES 1.5 KG":
+        ProductRule(1, "7501468141043", "CRECELAC 0-12 M 1.5 KG"),
+
+    "LECHELAK LECHE ENTERA DE CABRA EN POLVO 340GR":
+        ProductRule(1, "7501468144501", "LECHELAK LECHE DE CABRA 340 G"),
+
+    "6 PACK FORMULA CRECELAC BEBE 0-12 MESES 800GR":
+        ProductRule(6, "7501468140442", "CRECELAC 0-12 M 800 GR"),
+
+    "6 PACK FORMULA CRECELAC FIRSTEP 1-3 ANOS 1.5 KG":
+        ProductRule(6, "7501468140947", "CRECELAC FIRSTEP 1-3 AÑOS 1.5 KG"),
+
+    "6 PACK FORMULA CRECELAC FIRSTEP 1-3 ANOS 800GR":
+        ProductRule(6, "7501468148301", "CRECELAC FIRSTEP 1-3 AÑOS 800 GR"),
+
+    "12 PACK LECHELAK - LECHE ENTERA DE CABRA - 340GR":
+        ProductRule(12, "7501468144501", "LECHELAK LECHE DE CABRA 340 G"),
+
+    "FORMULA CRECELAC FIRSTEP 1-3 ANOS 360GR":
+        ProductRule(1, "7501468148103", "CRECELAC FIRSTEP 1-3 AÑOS 360 GR"),
+
+    "FORMULA CRECELAC BEBE 0-12 MESES 400GR":
+        ProductRule(1, "7501468145508", "CRECELAC 0-12 M 400 GR"),
+
+    "12 PACK CRECELAC BEBE 0-12 MESES 400GR":
+        ProductRule(12, "7501468145508", "CRECELAC 0-12 M 400 GR"),
 }
 
-# Precompilamos reglas normalizadas para matchear rápido
 RULES_NORM = {strip_accents_upper(k): v for k, v in RAW_RULES.items()}
 
 
-def match_product_rule(title: str) -> ProductRule | None:
-    """
-    Intenta matchear el título (R) contra las reglas dadas.
-    - Normaliza (corrige mojibake, quita acentos, mayúsculas).
-    - Colapsa espacios.
-    """
+def match_product_rule(title: str):
+    if title is None:
+        return None
     t = strip_accents_upper(title)
-    t = re.sub(r"\s+", " ", t).strip()
+    t = re.sub(r"\s+", " ", t)
 
-    # match exacto
     if t in RULES_NORM:
         return RULES_NORM[t]
 
-    # match por inclusión (por si el título trae extras)
-    for key_norm, rule in RULES_NORM.items():
-        if key_norm in t:
-            return rule
-
+    for k, v in RULES_NORM.items():
+        if k in t:
+            return v
     return None
 
 
-def parse_grams(text: str) -> int | None:
-    """
-    Extrae gramaje en gramos desde texto o descripción estándar.
-    - 1.5 KG -> 1500
-    - 800 GR / 800G -> 800
-    - 340 GR / 340G -> 340
-    """
+def parse_grams(text: str):
     if text is None:
         return None
     s = strip_accents_upper(text)
 
-    # 1) KG (con decimales)
-    m = re.search(r"(\d+(?:[.,]\d+)?)\s*KG\b", s)
+    m = re.search(r"(\d+(?:[.,]\d+)?)\s*KG", s)
     if m:
-        val = float(m.group(1).replace(",", "."))
-        return int(round(val * 1000))
+        return int(float(m.group(1).replace(",", ".")) * 1000)
 
-    # 2) GR / G
-    m = re.search(r"\b(\d+)\s*(GR|G)\b", s)
+    m = re.search(r"\b(\d+)\s*(G|GR)\b", s)
     if m:
         return int(m.group(1))
 
@@ -249,146 +211,97 @@ def parse_grams(text: str) -> int | None:
 # Procesamiento principal
 # -----------------------------
 def process_dataframe(df: pd.DataFrame) -> pd.DataFrame:
-    df_out = df.copy()
+    out = df.copy()
 
-    col_AN = get_col_name_by_letter_or_name(df_out, "AN")
-    col_AP = get_col_name_by_letter_or_name(df_out, "AP")
-    col_Q = get_col_name_by_letter_or_name(df_out, "Q")
-    col_R = get_col_name_by_letter_or_name(df_out, "R")
+    col_AN = get_col_name_by_letter_or_name(out, "AN")
+    col_AP = get_col_name_by_letter_or_name(out, "AP")
+    col_Q = get_col_name_by_letter_or_name(out, "Q")
+    col_R = get_col_name_by_letter_or_name(out, "R")
 
-    # AN -> mayúsculas sin acentos + corrige mojibake
-    if col_AN is not None:
-        df_out[col_AN] = df_out[col_AN].apply(strip_accents_upper)
+    if col_AN:
+        out[col_AN] = out[col_AN].apply(strip_accents_upper)
 
-    # AP -> estado completo, mayúsculas sin acentos
-    if col_AP is not None:
-        df_out[col_AP] = df_out[col_AP].apply(normalize_state)
+    if col_AP:
+        out[col_AP] = out[col_AP].apply(normalize_state)
 
-    # Q y R -> nuevas columnas
-    qty_units = []
-    upcs = []
-    descs = []
-    grams = []
+    cantidades, upcs, descs, grams = [], [], [], []
 
-    # Si falta Q o R, igual creamos columnas vacías
-    if col_Q is None or col_R is None:
-        df_out["Cantidad"] = None
-        df_out["UPC"] = None
-        df_out["Descripcion"] = None
-        df_out["Gramaje"] = None
-        return df_out
+    if not col_Q or not col_R:
+        out["Cantidad"] = None
+        out["UPC"] = None
+        out["Descripcion"] = None
+        out["Gramaje"] = None
+        return out
 
-    # Asegurar Q numérica (si viene como texto)
-    q_series = pd.to_numeric(df_out[col_Q], errors="coerce").fillna(0).astype(int)
+    q_vals = pd.to_numeric(out[col_Q], errors="coerce").fillna(0).astype(int)
 
-    for q, title in zip(q_series.tolist(), df_out[col_R].tolist()):
+    for q, title in zip(q_vals, out[col_R]):
         rule = match_product_rule(title)
-        if rule is None:
-            qty_units.append(q if q != 0 else None)
-            upcs.append(None)
-            # guardamos el título limpio como fallback
-            desc_clean = strip_accents_upper(title) if title is not None else None
-            descs.append(desc_clean)
-            grams.append(parse_grams(desc_clean))
-        else:
-            qty_units.append(int(q) * int(rule.factor))
+        if rule:
+            cantidades.append(q * rule.factor)
             upcs.append(rule.upc)
             descs.append(rule.desc)
-            grams.append(parse_grams(rule.desc) or parse_grams(title))
+            grams.append(parse_grams(rule.desc))
+        else:
+            cantidades.append(q)
+            upcs.append(None)
+            clean = strip_accents_upper(title) if title else None
+            descs.append(clean)
+            grams.append(parse_grams(clean))
 
-    df_out["Cantidad"] = qty_units
-    df_out["UPC"] = upcs
-    df_out["Descripcion"] = descs
-    df_out["Gramaje"] = grams
+    out["Cantidad"] = cantidades
+    out["UPC"] = upcs
+    out["Descripcion"] = descs
+    out["Gramaje"] = grams
 
-    return df_out
+    return out
 
 
 # -----------------------------
 # Streamlit UI
 # -----------------------------
-st.set_page_config(page_title="Limpieza Excel/CSV Crecelac", layout="wide")
-st.title("Procesador de Excel/CSV (AN/AP + Productos packs + Gramaje)")
-
-st.markdown(
-    """
-Sube tu **Excel (.xlsx)** o **CSV** y el sistema:
-- Limpia **AN** (MAYÚSCULAS sin acentos + corrige textos raros tipo *LeÃ³n*).
-- Normaliza **AP** (abreviatura → estado completo en MAYÚSCULAS).
-- A partir de **Q (cantidad vendida)** y **R (título producto)** crea:
-  **Cantidad**, **UPC**, **Descripcion**
-- Crea **Gramaje** (en gramos).
-"""
-)
+st.set_page_config(page_title="Procesador Crecelac", layout="wide")
+st.title("Procesador Excel / CSV – Crecelac")
 
 uploaded = st.file_uploader("Sube tu archivo", type=["xlsx", "csv"])
 
-if uploaded is not None:
-    # Cargar
-    file_name = uploaded.name.lower()
-    df = None
-
-    if file_name.endswith(".csv"):
-        # intenta utf-8, si falla usa latin-1
+if uploaded:
+    if uploaded.name.lower().endswith(".csv"):
         raw = uploaded.getvalue()
         try:
             df = pd.read_csv(io.BytesIO(raw), dtype=str)
         except UnicodeDecodeError:
             df = pd.read_csv(io.BytesIO(raw), dtype=str, encoding="latin1")
-        # Convertir números donde se pueda sin romper textos
-        # (en process_dataframe se fuerza Q a numérica)
     else:
-        # Excel: permitir elegir hoja
         xls = pd.ExcelFile(uploaded)
-        sheet = st.selectbox("Hoja a procesar", xls.sheet_names)
+        sheet = st.selectbox("Hoja", xls.sheet_names)
         df = pd.read_excel(uploaded, sheet_name=sheet, dtype=str)
 
-    st.subheader("Vista previa (original)")
+    st.subheader("Original")
     st.dataframe(df.head(50), use_container_width=True)
 
-    df_processed = process_dataframe(df)
+    dfp = process_dataframe(df)
 
-    st.subheader("Vista previa (procesado)")
-    st.dataframe(df_processed.head(50), use_container_width=True)
+    st.subheader("Procesado")
+    st.dataframe(dfp.head(50), use_container_width=True)
 
-    # Descargas
-    # CSV
-    csv_bytes = df_processed.to_csv(index=False).encode("utf-8-sig")
     st.download_button(
-        "Descargar CSV procesado",
-        data=csv_bytes,
-        file_name="procesado.csv",
-        mime="text/csv",
+        "Descargar CSV",
+        dfp.to_csv(index=False).encode("utf-8-sig"),
+        "procesado.csv",
+        "text/csv",
         use_container_width=True,
     )
 
-    # Excel
     out_xlsx = io.BytesIO()
     with pd.ExcelWriter(out_xlsx, engine="openpyxl") as writer:
-        df_processed.to_excel(writer, index=False, sheet_name="Procesado")
+        dfp.to_excel(writer, index=False)
     st.download_button(
-        "Descargar Excel procesado",
-        data=out_xlsx.getvalue(),
-        file_name="procesado.xlsx",
-        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "Descargar Excel",
+        out_xlsx.getvalue(),
+        "procesado.xlsx",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         use_container_width=True,
     )
-
-    # Reporte rápido de columnas detectadas
-    st.markdown("### Diagnóstico de columnas detectadas (por AN/AP/Q/R)")
-    col_AN = get_col_name_by_letter_or_name(df, "AN")
-    col_AP = get_col_name_by_letter_or_name(df, "AP")
-    col_Q = get_col_name_by_letter_or_name(df, "Q")
-    col_R = get_col_name_by_letter_or_name(df, "R")
-    st.write(
-        {
-            "AN (detectada)": str(col_AN),
-            "AP (detectada)": str(col_AP),
-            "Q (detectada)": str(col_Q),
-            "R (detectada)": str(col_R),
-            "Total columnas": len(df.columns),
-        }
-    )
-
 else:
     st.info("Sube un archivo para comenzar.")
